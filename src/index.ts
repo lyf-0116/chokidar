@@ -514,9 +514,14 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
    * @param stats arguments to be passed with event
    * @internal
    */
-  public async emitEvent(event: EventName, path: Path, stats?: Stats): Promise<void> {
+  public async emitEvent(
+    event: EventName,
+    path: Path,
+    stats?: Stats,
+    options: import('./policy.js').EmitOptions = {}
+  ): Promise<void> {
     if (this.closed) return;
-    await this.events.emit(event, path, stats);
+    await this.events.emit(event, path, stats, options);
   }
 
   /**
@@ -670,7 +675,12 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
    * @param item      base path of item/directory
    * @internal
    */
-  public removePath(directory: string, item: string, isDirectory?: boolean): void {
+  public removePath(
+    directory: string,
+    item: string,
+    isDirectory?: boolean,
+    insideDirectoryRemoval = false
+  ): void {
     // if what is being deleted is a directory, get that directory's paths
     // for recursive deleting and cleaning of watched object
     // if it is not a directory, nestedDirectoryChildren will be empty array
@@ -681,9 +691,18 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     // Removal is idempotent: a second caller finds nothing tracked and emits
     // nothing, while a path re-added in between is truthfully removed again.
 
+    if (isDirectory && !insideDirectoryRemoval) {
+      this.events.flushPendingUnlinks(
+        (candidate) => isSameOrInside(logicalKey, candidate),
+        (candidate) => !this.tree.peekDirectory(sp.dirname(candidate))?.has(sp.basename(candidate))
+      );
+    }
+
     // Recursively remove children directories / files.
     const nestedDirectoryChildren = this.tree.peekDirectory(path)?.getChildren() ?? [];
-    for (const nested of nestedDirectoryChildren) this.removePath(path, nested);
+    for (const nested of nestedDirectoryChildren) {
+      this.removePath(path, nested, undefined, true);
+    }
 
     // Check if item was on the watched list and remove it
     const wasTracked = this.tree.peekDirectory(directory)?.has(item) ?? false;
@@ -711,7 +730,11 @@ export class FSWatcher extends EventEmitter<FSWatcherEventMap> {
     this.tree.watched.delete(logicalKey);
     this.tree.observed.delete(logicalKey);
     const eventName: EventName = isDirectory ? EV.UNLINK_DIR : EV.UNLINK;
-    if (wasTracked && !suppressEvent && !this.isIgnored(path)) this.emitEvent(eventName, path);
+    if (wasTracked && !suppressEvent && !this.isIgnored(path)) {
+      this.emitEvent(eventName, path, undefined, {
+        bulkUnlink: insideDirectoryRemoval && eventName === EV.UNLINK,
+      });
+    }
 
     // Avoid conflicts if we later create another file with the same name
     this.closePath(path);

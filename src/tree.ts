@@ -12,6 +12,7 @@ import {
   type FSWInstanceOptions,
   type NativeTrigger,
   type Path,
+  type StatIdentity,
   type WatchHandlers,
   type WatchHelper,
 } from './runtime.js';
@@ -180,11 +181,12 @@ export class ReconciliationQueue {
 const CURRENT = '.';
 const PARENT = '..';
 const RECURSIVE_CREATE_BURST_WINDOW = 25;
-const RECURSIVE_WRITE_BURST_WINDOW = 10;
 
 export type ObservedPathFact = {
   size: number;
   mtimeMs: number;
+  ctimeMs: number;
+  birthtimeMs: number;
   ino: number;
   kind: 'file' | 'directory' | 'symlink' | 'other';
   transition?: 'add' | 'change';
@@ -197,6 +199,8 @@ export type ObservedPathFact = {
 const INITIAL_OBSERVATION_FACT: ObservedPathFact = Object.freeze({
   size: 0,
   mtimeMs: 0,
+  ctimeMs: 0,
+  birthtimeMs: 0,
   ino: 0,
   kind: 'other',
   initialRecursive: true,
@@ -217,6 +221,8 @@ function sameStatFact(fact: ObservedPathFact | undefined, stats: Stats): boolean
   return (
     fact?.size === current.size &&
     fact.mtimeMs === current.mtimeMs &&
+    fact.ctimeMs === current.ctimeMs &&
+    fact.birthtimeMs === current.birthtimeMs &&
     fact.ino === current.ino &&
     fact.kind === statKind(stats)
   );
@@ -309,10 +315,12 @@ export class TreeState {
   ): void {
     if (!this.observesNative()) return;
     if (!trigger && !initialRecursive && !retainWithoutTrigger) return;
-    const { size, mtimeMs, ino } = statIdentity(stats);
+    const { size, mtimeMs, ctimeMs, birthtimeMs, ino } = statIdentity(stats);
     this.observed.set(logicalPathKey(path), {
       size,
       mtimeMs,
+      ctimeMs,
+      birthtimeMs,
       ino,
       kind: statKind(stats),
       transition,
@@ -327,10 +335,22 @@ export class TreeState {
     path: Path,
     stats: Stats,
     trigger: NativeTrigger,
-    ignoreInitial: boolean
+    ignoreInitial: boolean,
+    initialParent?: StatIdentity,
+    parentChangedSinceInitial = false
   ): EventName | false | undefined {
     const previous = this.observed.get(logicalPathKey(path));
     if (!previous?.initialRecursive || trigger.rawEvent !== 'rename') return;
+    const { ctimeMs } = statIdentity(stats);
+    const createdSinceScan =
+      initialParent === undefined ||
+      !Number.isFinite(ctimeMs) ||
+      parentChangedSinceInitial ||
+      ctimeMs > initialParent.ctimeMs;
+    if (!createdSinceScan) {
+      previous.initialRecursive = false;
+      return false;
+    }
     this.recordObserved(path, stats, 'add', trigger);
     if (!ignoreInitial) return false;
     return stats.isDirectory() ? EVENTS.ADD_DIR : EVENTS.ADD;
@@ -358,13 +378,12 @@ export class TreeState {
   /** True when a tracked directory path now names a different directory inode. */
   replacedSinceObserved(path: Path, stats: Stats): boolean {
     const previous = this.observed.get(logicalPathKey(path));
-    const { ino } = statIdentity(stats);
+    const { ino, birthtimeMs } = statIdentity(stats);
     return (
       previous?.kind === 'directory' &&
       stats.isDirectory() &&
-      previous.ino !== 0 &&
-      ino !== 0 &&
-      previous.ino !== ino
+      ((previous.ino !== 0 && ino !== 0 && previous.ino !== ino) ||
+        (previous.birthtimeMs !== 0 && birthtimeMs !== 0 && previous.birthtimeMs !== birthtimeMs))
     );
   }
 
@@ -397,11 +416,10 @@ export class TreeState {
       sameFact &&
       previous?.transition === 'change' &&
       previous.relativePath === trigger.relativePath &&
-      withinWindow(previous, trigger, RECURSIVE_WRITE_BURST_WINDOW) &&
       previous.rawEvent === trigger.rawEvent;
     const duplicate = duplicateUnchanged || duplicateCreate || duplicateWrite;
     const transition = duplicateWrite
-      ? undefined
+      ? previous?.transition
       : duplicateUnchanged
         ? previous?.transition
         : 'change';
@@ -437,7 +455,12 @@ export interface WatcherContext {
   addPathCloser(path: Path, closer: PathCloser): void;
   capturePathGeneration(): number;
   closePath(path: Path, recursive?: boolean): void;
-  emitEvent(event: EventName, path: Path, stats?: Stats): Promise<void>;
+  emitEvent(
+    event: EventName,
+    path: Path,
+    stats?: Stats,
+    options?: import('./policy.js').EmitOptions
+  ): Promise<void>;
   createHelper(path: Path): WatchHelper;
   handleError(error: unknown): void;
   isIgnored(path: Path, stats?: Stats): boolean;

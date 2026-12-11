@@ -155,7 +155,13 @@ export function normalizePath(path: Path): Path {
   if (unc && !normalized.startsWith('//')) normalized = `/${normalized}`;
   return normalized;
 }
-export type StatIdentity = { size: number; mtimeMs: number; ino: number };
+export type StatIdentity = {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  birthtimeMs: number;
+  ino: number;
+};
 /**
  * Plain-number size, mtime, and inode. readdirp returns BigIntStats on Windows,
  * which never compare equal to the number Stats of `lstat`.
@@ -167,7 +173,13 @@ export function statIdentity(stats: Stats): StatIdentity {
   const nsec = big.mtimeNs % 1_000_000_000n;
   // Node's own number formula, so both kinds of Stats agree exactly.
   const mtimeMs = Number(sec) * 1e3 + Number(nsec) / 1e6;
-  return { size: Number(big.size), mtimeMs, ino: Number(big.ino) };
+  const ctimeSec = big.ctimeNs / 1_000_000_000n;
+  const ctimeNsec = big.ctimeNs % 1_000_000_000n;
+  const ctimeMs = Number(ctimeSec) * 1e3 + Number(ctimeNsec) / 1e6;
+  const birthtimeSec = big.birthtimeNs / 1_000_000_000n;
+  const birthtimeNsec = big.birthtimeNs % 1_000_000_000n;
+  const birthtimeMs = Number(birthtimeSec) * 1e3 + Number(birthtimeNsec) / 1e6;
+  return { size: Number(big.size), mtimeMs, ctimeMs, birthtimeMs, ino: Number(big.ino) };
 }
 export function logicalPathKey(path: Path): LogicalPathKey {
   const resolved = sp.resolve(path);
@@ -245,6 +257,7 @@ export class WatchHelper {
   recursiveRoot?: string;
   recursiveDisabled?: boolean;
   observationTrigger?: NativeTrigger;
+  initialDirectorySnapshots: Map<string, StatIdentity>;
   realpathAncestry: Set<string>;
   pathGeneration: number;
   private readonly context: WatchHelperContext;
@@ -253,6 +266,7 @@ export class WatchHelper {
     this.context = context;
     this.watchPath = path.replace(REPLACER_RE, '');
     this.followSymlinks = follow;
+    this.initialDirectorySnapshots = new Map();
     this.realpathAncestry = new Set();
     this.pathGeneration = context.capturePathGeneration();
   }
@@ -263,6 +277,7 @@ export class WatchHelper {
     helper.recursiveRoot = this.recursiveRoot;
     helper.recursiveDisabled = this.recursiveDisabled;
     helper.observationTrigger = this.observationTrigger;
+    helper.initialDirectorySnapshots = this.initialDirectorySnapshots;
     helper.realpathAncestry = new Set(this.realpathAncestry);
     helper.pathGeneration = this.pathGeneration;
     return helper;

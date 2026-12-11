@@ -1603,6 +1603,41 @@ export function registerV6Tests(context: TestHarness): void {
       equal(lastSize(), Buffer.byteLength('a distinct and longer later write'));
     });
 
+    it('should suppress repeated unchanged callbacks from one save even when delayed', async () => {
+      await mkdir(context.currentDir, { recursive: true });
+      const file = dpath('one-save-three-callbacks.txt');
+      await write(file, 'initial');
+      const scheduler = new VirtualScheduler();
+      const watcher = new chokidar.FSWatcher(
+        { backend: 'native-recursive', atomic: false },
+        scheduler
+      );
+      WATCHERS.push(watcher);
+      const root = sp.resolve(context.currentDir);
+      const helper = internals(watcher).createHelper(root);
+      helper.recursiveRoot = root;
+      internals(watcher).directoryEntry(root).add(sp.basename(file));
+      internals(watcher).recordObserved(file, await lstat(file), 'add');
+      internals(watcher).tree.clearInitialCreates(root);
+      const spy = createSpy<EmitArgs, void>();
+      watcher.on(EV.CHANGE, spy);
+
+      await write(file, 'saved once');
+      for (let sequence = 0; sequence < 3; sequence++) {
+        await internals(watcher).handler.reconcileNativeTrigger(root, helper, {
+          kind: 'native',
+          resource: root as BackendResourceKey,
+          rawEvent: 'change',
+          relativePath: sp.basename(file),
+          sequence,
+          observedAt: scheduler.now(),
+        });
+        scheduler.advanceBy(100);
+      }
+
+      equal(spy.callCount, 1);
+    });
+
     it('should report a truncate-then-write as one change with the written stats', async () => {
       await mkdir(context.currentDir, { recursive: true });
       const file = dpath('truncated-write.txt');
@@ -2001,6 +2036,63 @@ export function registerV6Tests(context: TestHarness): void {
             await watcher.close();
             backendTesting.setRecursiveWatchFactory();
           }
+        }
+      });
+
+      it('should discard a large startup rename echo without rescanning the tree', async () => {
+        const root = dpath('startup-echo');
+        await mkdir(root, { recursive: true });
+        const files = Array.from({ length: 1100 }, (_, index) => `existing-${index}.txt`);
+        for (const file of files) await write(sp.join(root, file), 'existing');
+
+        const watcher = new chokidar.FSWatcher({
+          backend: 'native-recursive',
+          ignoreInitial: true,
+          atomic: false,
+        });
+        WATCHERS.push(watcher);
+        const handler = internals(watcher).handler;
+        let publish!: (event: 'rename' | 'change', filename: string | null) => void;
+        backendTesting.setRecursiveWatchFactory((_path, _options, listener) => {
+          publish = listener;
+          return createFakeNativeWatcher();
+        });
+        const originalRead = handler.scanRecursiveTree.bind(handler);
+        let releaseRead = () => {};
+        let readStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+          readStarted = resolve;
+        });
+        const barrier = new Promise<void>((resolve) => {
+          releaseRead = resolve;
+        });
+        let scanCount = 0;
+        handler.scanRecursiveTree = async (...args) => {
+          scanCount += 1;
+          if (scanCount === 1) {
+            readStarted();
+            await barrier;
+          }
+          return originalRead(...args);
+        };
+        const allSpy = createSpy<FSWatcherEventMap['all'], void>();
+        watcher.on(EV.ALL, allSpy);
+
+        try {
+          const ready = waitForWatcher(watcher);
+          watcher.add(root);
+          await started;
+          for (const file of files) publish('rename', file);
+          releaseRead();
+          await ready;
+          await internals(watcher).drainTasks();
+
+          equal(scanCount, 1);
+          equal(allSpy.callCount, 0);
+        } finally {
+          releaseRead();
+          await watcher.close();
+          backendTesting.setRecursiveWatchFactory();
         }
       });
 
@@ -3053,6 +3145,42 @@ export function registerV6Tests(context: TestHarness): void {
       const added = dpath('replaced/new.txt');
       await write(added, 'new');
       await waitFor([[addSpy, 1, [added]]]);
+    });
+
+    it('should report every file when a directory is deleted and recreated within atomic mode', async () => {
+      const victim = dpath('recreated-atomic');
+      const first = sp.join(victim, 'a.txt');
+      const second = sp.join(victim, 'sub', 'b.txt');
+      await mkdir(sp.dirname(second), { recursive: true });
+      await write(first, 'old');
+      await write(second, 'old');
+      const watcher = cwatch(context.currentDir, {
+        backend: 'native',
+        ignoreInitial: true,
+        atomic: true,
+      });
+      await waitForWatcher(watcher);
+      const unlinkSpy = createSpy<EmitArgs, void>();
+      const addSpy = createSpy<EmitArgs, void>();
+      const changeSpy = createSpy<EmitArgs, void>();
+      watcher.on(EV.UNLINK, unlinkSpy).on(EV.ADD, addSpy).on(EV.CHANGE, changeSpy);
+
+      await rmr(victim);
+      await mkdir(sp.join(victim, 'sub'), { recursive: true });
+      await write(first, 'new');
+      await write(second, 'new');
+
+      await waitFor([
+        [unlinkSpy, 1, [first]],
+        [unlinkSpy, 1, [second]],
+        [addSpy, 1, [first]],
+        [addSpy, 1, [second]],
+      ]);
+      equal(getCallsWith(unlinkSpy, [first]).length, 1);
+      equal(getCallsWith(unlinkSpy, [second]).length, 1);
+      equal(getCallsWith(addSpy, [first]).length, 1);
+      equal(getCallsWith(addSpy, [second]).length, 1);
+      equal(getCallsWith(changeSpy, [first]).length + getCallsWith(changeSpy, [second]).length, 0);
     });
 
     it('should re-establish a native directory handle retired after a runtime error', async () => {

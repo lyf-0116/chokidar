@@ -39,9 +39,10 @@ test seam and is not packaged.
    `unwatch()`.
 5. Every timer belongs to `EventPolicy`, a subscription closer, or a shared backend resource.
 6. A directory subscription is established before its scan; callbacks arriving during the scan
-   are buffered (at most 1024) and replayed without coalescing before the subscription goes
-   live; overflow degrades to one bulk rescan (of the whole tree for a recursive root), and
-   callbacks arriving during that rescan are buffered and replayed in turn.
+   are buffered and replayed before the subscription goes live. Recursive `rename` replay is
+   bounded by the scanned tree and retained rather than overflowing; other callback overflow
+   degrades to one bulk rescan (of the whole tree for a recursive root), and callbacks arriving
+   during that rescan are buffered and replayed in turn.
 7. Backend resources may be shared across watchers; trees, ignores, symlink state, and event
    timing never are.
 8. `ready` means initial tracked-task quiescence: it fires at most once and never after close.
@@ -140,11 +141,16 @@ per-directory handle that reports its own deletion (a `rename` of its basename w
 while the directory exists again; subscribers re-subscribe and reconcile it.
 
 `TreeState.observed` records native stat facts to suppress backend-shaped echoes: a
-create-then-change echo within 25 ms, a same-kind write echo within 10 ms, and an unchanged
-initial/null-name file invalidation. The echo windows only collapse a callback whose stat fact
-matches the one already published; a different fact is a write that landed after that stat. Facts
-also retain each subscribed directory's identity. The 50 ms `change` window in `EventPolicy`
-remains the only user-visible burst window.
+create-then-change echo within 25 ms, a repeated same-kind write callback whose full stat fact
+(including ctime) is unchanged, and an unchanged initial/null-name file invalidation. The echo
+windows only collapse a callback whose stat fact matches the one already published; a different
+fact is a write that landed after that stat. Facts also retain each subscribed directory's
+identity. The 50 ms `change` window in `EventPolicy` remains the only user-visible burst window.
+
+Initial recursive replay uses a pre-scan snapshot of each parent directory. A `rename` for a path
+that was already present and whose parent is unchanged is a startup echo, not a create, even when
+the filesystem timestamp and the callback are delayed. This keeps large no-op startups event-free
+without a second tree scan.
 
 ## Event policy
 
@@ -160,8 +166,11 @@ closed/path-generation check -> Windows/cwd presentation -> pending write bump
   cancelled wait never adopts a newer one, and a file found missing always ends its wait.
 - The change window replays the newest differing stats once when it closes.
 - A leading `change` whose stats show an empty file is held until a non-empty callback for the path
-  arrives (at most 10 ms), then publishes the newest stats: `writeFile` truncates before it writes,
-  and a callback can stat in between (always on Windows with Node 22/24).
+  arrives (at most 10 ms), then re-checks the file before publishing: `writeFile` truncates before
+  it writes, and a callback can stat in between (always on Windows with Node 22/24).
+- A directory subtree deletion is not an editor's single-file atomic save. Pending file unlinks
+  below the directory are flushed, and removals discovered while walking the subtree bypass the
+  atomic unlink/add pairing, so every former file is reported before a recreation is scanned.
 - `removePath` is idempotent: it emits only for a tracked item, so concurrent removal paths cannot
   double-emit, while a path recreated in between is truthfully removed again.
 - `alwaysStat` fills missing stats; a stat failure suppresses that event and reports the error.

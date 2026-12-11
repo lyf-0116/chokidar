@@ -24,6 +24,8 @@ import {
   type NativeTrigger,
   type Path,
   type SchedulerTimer,
+  type StatIdentity,
+  statIdentity,
 } from './runtime.js';
 import { type DirEntry, resolveRecursiveCandidate, type WatcherContext } from './tree.js';
 
@@ -60,19 +62,36 @@ function sameMappedFileSnapshot(left: MappedFileSnapshot, right: MappedFileSnaps
   );
 }
 
+function sameInitialDirectory(snapshot: StatIdentity, stats: Stats): boolean {
+  const current = statIdentity(stats);
+  return (
+    stats.isDirectory() &&
+    snapshot.size === current.size &&
+    snapshot.mtimeMs === current.mtimeMs &&
+    snapshot.ctimeMs === current.ctimeMs &&
+    snapshot.birthtimeMs === current.birthtimeMs &&
+    snapshot.ino === current.ino
+  );
+}
+
 class ReplayBuffer<T> {
   readonly entries: T[] = [];
   overflow?: T;
   readonly limit: number;
-  constructor(limit: number) {
+  private readonly canOverflow: (value: T) => boolean;
+  constructor(limit: number, canOverflow: (value: T) => boolean = () => true) {
     this.limit = limit;
+    this.canOverflow = canOverflow;
   }
   get overflowed(): boolean {
     return this.overflow !== undefined;
   }
   push(value: T): void {
-    if (this.entries.length < this.limit && !this.overflowed) this.entries.push(value);
-    else this.overflow = value;
+    if (!this.overflowed && (!this.canOverflow(value) || this.entries.length < this.limit)) {
+      this.entries.push(value);
+    } else {
+      this.overflow = value;
+    }
   }
   clear(): void {
     this.entries.length = 0;
@@ -750,6 +769,9 @@ export class ObservationEngine {
       if (!this.isHelperActive(wh, path)) return;
       const directory = sp.dirname(path);
       const item = sp.basename(path);
+      if (stats.isDirectory() && !wh.initialDirectorySnapshots.has(logicalPathKey(path))) {
+        wh.initialDirectorySnapshots.set(logicalPathKey(path), statIdentity(stats));
+      }
       if (rescan) {
         rescan.seen.add(logicalPathKey(path));
         if (stats.isDirectory()) rescan.directories.push(path);
@@ -911,6 +933,20 @@ export class ObservationEngine {
         return;
       }
       if (fsw.closed) return;
+      if (candidate !== root) {
+        const parentPath = sp.dirname(candidate);
+        try {
+          const parentStats = await lstat(parentPath);
+          if (fsw.tree.replacedSinceObserved(parentPath, parentStats)) {
+            fsw.removePath(sp.dirname(parentPath), sp.basename(parentPath), true);
+            const directoryHelper = helper().fork(parentPath);
+            await this.addPathOnce(parentPath, false, directoryHelper, Math.max(0, depth - 1));
+            return;
+          }
+        } catch (parentError) {
+          if (!isMissingError(parentError)) this.reportError(parentError);
+        }
+      }
       const missingPath =
         candidate === root ? root : await this.highestMissingPath(root, candidate);
       if (fsw.closed) return;
@@ -922,6 +958,19 @@ export class ObservationEngine {
       const parentPath = sp.dirname(missingPath);
       const item = sp.basename(missingPath);
       if (fsw.tree.getDirectory(parentPath).has(item)) {
+        if (missingPath !== root) {
+          try {
+            const parentStats = await lstat(parentPath);
+            if (fsw.tree.replacedSinceObserved(parentPath, parentStats)) {
+              fsw.removePath(sp.dirname(parentPath), sp.basename(parentPath), true);
+              const directoryHelper = helper().fork(parentPath);
+              await this.addPathOnce(parentPath, false, directoryHelper, Math.max(0, depth - 1));
+              return;
+            }
+          } catch (parentError) {
+            if (!isMissingError(parentError)) this.reportError(parentError);
+          }
+        }
         fsw.removePath(parentPath, item);
       } else if (!exact) {
         await this.readDirectory(
@@ -943,12 +992,46 @@ export class ObservationEngine {
       return;
     }
 
+    const candidateParent = candidate === root ? undefined : sp.dirname(candidate);
+    const initialParent = candidateParent
+      ? rootHelper.initialDirectorySnapshots.get(logicalPathKey(candidateParent))
+      : undefined;
+    let parentStats: Stats | undefined;
+    let parentChangedSinceInitial = false;
+    if (candidateParent && initialParent && trigger.rawEvent === 'rename') {
+      try {
+        parentStats = await lstat(candidateParent);
+        parentChangedSinceInitial = !sameInitialDirectory(initialParent, parentStats);
+      } catch (error) {
+        if (!isMissingError(error)) this.reportError(error);
+      }
+    }
+
+    if (stats.isFile() && trigger.rawEvent === 'rename' && candidateParent) {
+      try {
+        parentStats ??= await lstat(candidateParent);
+        if (fsw.tree.replacedSinceObserved(candidateParent, parentStats)) {
+          // The containing directory was deleted and recreated before this
+          // child callback ran. Remove the old subtree as one unit so every
+          // former child is reported, then scan the replacement once.
+          fsw.removePath(sp.dirname(candidateParent), sp.basename(candidateParent), true);
+          const directoryHelper = helper().fork(candidateParent);
+          await this.addPathOnce(candidateParent, false, directoryHelper, Math.max(0, depth - 1));
+          return;
+        }
+      } catch (error) {
+        if (!isMissingError(error)) this.reportError(error);
+      }
+    }
+
     if (!stats.isDirectory() && !(stats.isSymbolicLink() && fsw.options.followSymlinks)) {
       const initialCreate = fsw.tree.consumeInitialCreate(
         candidate,
         stats,
         trigger,
-        fsw.options.ignoreInitial
+        fsw.options.ignoreInitial,
+        initialParent,
+        parentChangedSinceInitial
       );
       if (initialCreate !== undefined) {
         if (initialCreate) fsw.emitEvent(initialCreate, candidate, stats);
@@ -1016,7 +1099,9 @@ export class ObservationEngine {
         candidate,
         stats,
         trigger,
-        fsw.options.ignoreInitial
+        fsw.options.ignoreInitial,
+        initialParent,
+        parentChangedSinceInitial
       );
       if (initialCreate !== undefined) {
         if (initialCreate) {
@@ -1043,7 +1128,9 @@ export class ObservationEngine {
         candidate,
         stats,
         trigger,
-        fsw.options.ignoreInitial
+        fsw.options.ignoreInitial,
+        initialParent,
+        parentChangedSinceInitial
       );
       if (initialCreate !== undefined) {
         if (initialCreate) {
@@ -1157,7 +1244,13 @@ export class ObservationEngine {
     const fsw = this.fsw;
     const generation = fsw.lifecycle.generation;
     const rootKey = logicalPathKey(dir);
-    const buffered = new ReplayBuffer<NativeTrigger>(RECURSIVE_TRIGGER_BUFFER_LIMIT);
+    // Startup replay can legitimately contain one rename per existing file.
+    // Those are bounded by the scanned tree, so retaining them avoids turning
+    // a large no-op initialization into a second full filesystem scan.
+    const buffered = new ReplayBuffer<NativeTrigger>(
+      RECURSIVE_TRIGGER_BUFFER_LIMIT,
+      (trigger) => trigger.rawEvent !== 'rename'
+    );
     const fallbackClosers: Array<() => void | Promise<void>> = [];
     let phase: 'scanning' | 'replaying' | 'live' | 'recovering' | 'closed' = 'scanning';
     let pendingFailure: unknown;
@@ -1382,6 +1475,10 @@ export class ObservationEngine {
     wh: WatchHelper
   ): Promise<(() => void | Promise<void>) | undefined> {
     if (!this.isHelperActive(wh, dir)) return;
+    const directoryKey = logicalPathKey(dir);
+    if (!wh.initialDirectorySnapshots.has(directoryKey)) {
+      wh.initialDirectorySnapshots.set(directoryKey, statIdentity(stats));
+    }
     if (target) {
       this.fsw.tree.getDirectory(dir);
     } else {

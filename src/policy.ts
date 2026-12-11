@@ -1,4 +1,5 @@
 import type { Stats } from 'node:fs';
+import { statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import * as sp from 'node:path';
 import {
@@ -22,6 +23,10 @@ import {
 import { LifecycleScope } from './tree.js';
 
 export type PendingWrite = { lastChange: number; cancelWait: () => EventName };
+export type EmitOptions = {
+  /** A file removed as part of a directory subtree, not an atomic save. */
+  bulkUnlink?: boolean;
+};
 export type PendingChangeEmission = {
   path: Path;
   stats?: Stats;
@@ -62,7 +67,13 @@ function sameChangeStats(left: Stats | undefined, right: Stats | undefined): boo
   if (left === undefined || right === undefined) return false;
   const a = statIdentity(left);
   const b = statIdentity(right);
-  return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino;
+  return (
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.birthtimeMs === b.birthtimeMs &&
+    a.ino === b.ino
+  );
 }
 
 /** Converts truthful tree transitions into the public, timing-aware event API. */
@@ -73,6 +84,7 @@ export class EventPolicy {
   readonly pendingChanges: Map<string, PendingChangeEmission> = new Map();
   readonly heldAdds: Map<string, HeldAdd> = new Map();
   readonly throttled: Map<ThrottleType, Map<string, Throttler>> = new Map();
+  private readonly recentAdds: Set<string> = new Set();
   private readonly context: EventPolicyContext;
 
   constructor(context: EventPolicyContext) {
@@ -102,7 +114,33 @@ export class EventPolicy {
     return timer;
   }
 
-  async emit(event: EventName, path: Path, stats?: Stats): Promise<void> {
+  private currentHeldStats(path: Path, stats: Stats): Stats {
+    if (!isEmptyFile(stats)) return stats;
+    const cwd = this.context.options.cwd;
+    const fullPath = cwd && !sp.isAbsolute(path) ? sp.join(cwd, path) : path;
+    try {
+      return statSync(fullPath);
+    } catch (error) {
+      if (!isMissingError(error)) this.context.handleError(error);
+      return stats;
+    }
+  }
+
+  private publish(event: EventName, args: EmitArgs, logicalKey?: string): void {
+    if (logicalKey && (event === EVENTS.ADD || event === EVENTS.ADD_DIR)) {
+      const addKey = `${event}\0${logicalKey}`;
+      if (this.recentAdds.has(addKey)) return;
+      this.recentAdds.add(addKey);
+    }
+    this.context.publish(event, args);
+  }
+
+  async emit(
+    event: EventName,
+    path: Path,
+    stats?: Stats,
+    emitOptions: EmitOptions = {}
+  ): Promise<void> {
     if (this.context.isClosed()) return;
 
     const { options, scheduler } = this.context;
@@ -128,6 +166,8 @@ export class EventPolicy {
     }
 
     if (event === EVENTS.UNLINK || event === EVENTS.UNLINK_DIR) {
+      this.recentAdds.delete(`${EVENTS.ADD}\0${logicalKey}`);
+      this.recentAdds.delete(`${EVENTS.ADD_DIR}\0${logicalKey}`);
       this.dropPendingChange(logicalKey);
       this.throttled.get(EVENTS.CHANGE)?.get(logicalKey)?.clear(false);
     }
@@ -139,7 +179,13 @@ export class EventPolicy {
       return;
     }
 
-    if (options.atomic) {
+    if (event === EVENTS.UNLINK && emitOptions.bulkUnlink) {
+      const existing = this.pendingUnlinks.get(logicalKey);
+      if (existing) {
+        scheduler.clearTimeout(existing.timer);
+        this.pendingUnlinks.delete(logicalKey);
+      }
+    } else if (this.context.options.atomic) {
       if (event === EVENTS.UNLINK) {
         const existing = this.pendingUnlinks.get(logicalKey);
         if (existing) scheduler.clearTimeout(existing.timer);
@@ -151,9 +197,9 @@ export class EventPolicy {
             this.pendingUnlinks.delete(logicalKey);
             if (this.context.isClosed()) return;
             const [pendingEvent, ...pendingArgs] = pending.event;
-            this.context.publish(pendingEvent, pendingArgs);
+            this.publish(pendingEvent, pendingArgs, logicalKey);
           },
-          typeof options.atomic === 'number' ? options.atomic : 100
+          typeof this.context.options.atomic === 'number' ? this.context.options.atomic : 100
         );
         this.pendingUnlinks.set(logicalKey, { event: entry, timer });
         return;
@@ -172,11 +218,11 @@ export class EventPolicy {
         if (error) {
           event = EVENTS.ERROR;
           (args as unknown as EmitErrorArgs)[0] = error;
-          this.context.publish(event, args);
+          this.publish(event, args, logicalKey);
         } else if (currentStats) {
           if (args.length > 1) args[1] = currentStats;
           else args.push(currentStats);
-          this.context.publish(event, args);
+          this.publish(event, args, logicalKey);
         }
       };
       this.awaitWriteFinish(path, awf.stabilityThreshold, event, awfEmit, logicalKey);
@@ -199,8 +245,11 @@ export class EventPolicy {
             return;
           }
           const heldArgs: EmitArgs = [this.presentPath(held.path)];
-          if (held.stats) heldArgs.push(held.stats);
-          this.context.publish(EVENTS.ADD, heldArgs);
+          if (held.stats) {
+            held.stats = this.currentHeldStats(held.path, held.stats);
+            heldArgs.push(held.stats);
+          }
+          this.publish(EVENTS.ADD, heldArgs, logicalKey);
         },
       };
       held.timer = this.setTimeout(held.release, EMPTY_FILE_HOLD);
@@ -249,8 +298,11 @@ export class EventPolicy {
           }
           pending.replay = false;
           const heldArgs: EmitArgs = [this.presentPath(pending.path)];
-          if (pending.stats) heldArgs.push(pending.stats);
-          this.context.publish(EVENTS.CHANGE, heldArgs);
+          if (pending.stats) {
+            pending.stats = this.currentHeldStats(pending.path, pending.stats);
+            heldArgs.push(pending.stats);
+          }
+          this.publish(EVENTS.CHANGE, heldArgs, logicalKey);
         };
         pending.held = { timer: this.setTimeout(release, EMPTY_FILE_HOLD), release };
         return;
@@ -277,7 +329,7 @@ export class EventPolicy {
       }
       args.push(stats);
     }
-    this.context.publish(event, args);
+    this.publish(event, args, logicalKey);
   }
 
   throttle(
@@ -381,6 +433,8 @@ export class EventPolicy {
 
   cancelPath(path: Path): void {
     const logicalKey = logicalPathKey(path);
+    this.recentAdds.delete(`${EVENTS.ADD}\0${logicalKey}`);
+    this.recentAdds.delete(`${EVENTS.ADD_DIR}\0${logicalKey}`);
     const pendingUnlink = this.pendingUnlinks.get(logicalKey);
     if (pendingUnlink) {
       this.context.scheduler.clearTimeout(pendingUnlink.timer);
@@ -397,6 +451,25 @@ export class EventPolicy {
     readdirEntries
       ?.get(`${logicalPathKey(sp.dirname(logicalKey))}\0${sp.basename(logicalKey)}`)
       ?.clear(false);
+  }
+
+  /**
+   * A removed directory cannot be part of an editor's single-file atomic save.
+   * Publish pending file removals below it before the subtree is discarded.
+   */
+  flushPendingUnlinks(
+    contains: (path: string) => boolean,
+    shouldPublish: (path: string) => boolean = () => true
+  ): void {
+    for (const [key, pending] of this.pendingUnlinks) {
+      if (!contains(key) || !shouldPublish(key)) continue;
+      this.context.scheduler.clearTimeout(pending.timer);
+      this.pendingUnlinks.delete(key);
+      if (!this.context.isClosed()) {
+        const [event, ...args] = pending.event;
+        this.context.publish(event, args as EmitArgs);
+      }
+    }
   }
 
   cancelWhere(contains: (path: string) => boolean): void {
@@ -422,6 +495,7 @@ export class EventPolicy {
     this.pendingChanges.clear();
     this.heldAdds.forEach(({ timer }) => this.context.scheduler.clearTimeout(timer));
     this.heldAdds.clear();
+    this.recentAdds.clear();
     this.throttled.forEach((entries) => {
       entries.forEach((throttler) => throttler.clear(false));
     });
